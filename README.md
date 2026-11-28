@@ -3,7 +3,7 @@
 Node.js backend that manages products and inventory on a Shopify development store through the **Admin GraphQL API**, and receives/verifies `products/update` webhooks.
 
 - API version: **2026-04** (pinned; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
-- Runtime: **Node >= 22.5** (uses built-in `node:sqlite`). **No npm dependencies.**
+- Runtime: **Node >= 22.5** (uses built-in `node:sqlite`). Framework: **Express 5** (the only npm dependency).
 - Docs: [API reference](docs/API.md) - [Architecture](docs/ARCHITECTURE.md) - [Postman collection](postman/shopify-product-api.postman_collection.json)
 
 ## Required Shopify scopes
@@ -17,11 +17,11 @@ Node.js backend that manages products and inventory on a Shopify development sto
 ## Setup
 1. **Dev store + app.** In the Shopify Dev Dashboard create an app, grant the scopes above, install it on your development store.
 2. **Configure.** `cp .env.example .env` and fill in `SHOPIFY_SHOP_DOMAIN`, `SHOPIFY_CLIENT_ID`, `SHOPIFY_CLIENT_SECRET` (or a static `SHOPIFY_ACCESS_TOKEN`), `INTERNAL_API_KEY` (any long random string), `SHOPIFY_WEBHOOK_SECRET` (the app's client secret). `.env` is git-ignored; only placeholders are in `.env.example`.
-3. **Run.** `npm start` (health check: `GET /health`).
+3. **Install and run.** `npm install`, then `npm start` (health check: `GET /health`).
 4. **Expose for webhooks.** Run a tunnel (e.g. `cloudflared tunnel --url http://localhost:3000` or ngrok), set `PUBLIC_BASE_URL` to the HTTPS URL, then `npm run register-webhook`. (Alternative: declare the subscription in `shopify.app.toml` with `topics = ["products/update"]` and `uri = "<url>/api/webhooks/products-update"`.)
 
 ## Testing
-**Automated** (no credentials needed, uses a mock Shopify): `npm test` -> 22 tests covering pagination/filter, create/update flows, inventory mutation shape, validation, 401/403/404/422/502/503 mapping, THROTTLED/429/5xx retries, token refresh, HMAC (valid/invalid/tampered/raw-bytes), duplicates, out-of-order events, and log redaction.
+**Automated** (run `npm install` first; no Shopify credentials needed, uses a mock Shopify): `npm test` -> 22 tests covering pagination/filter, create/update flows, inventory mutation shape, validation, 401/403/404/422/502/503 mapping, THROTTLED/429/5xx retries, token refresh, HMAC (valid/invalid/tampered/raw-bytes), duplicates, out-of-order events, and log redaction.
 
 **Manual against your store** (import the Postman collection and set `baseUrl` + `apiKey`, or use curl):
 ```bash
@@ -34,8 +34,8 @@ Webhook: edit a product in Shopify Admin, then `GET /api/webhooks/events`. Local
 
 ## Project layout
 ```
-src/  app.js http.js config.js db.js webhooks.js server.js
-      lib/ (validate, errors, logger+redaction, cache, ids)   shopify/ (client, auth, products)   graphql/operations.js
+src/  app.js config.js db.js webhooks.js server.js
+      lib/ (validate, errors, logger+redaction, cache, ids, security)   shopify/ (client, auth, products)   graphql/operations.js
 test/  scripts/  docs/  postman/  .env.example
 ```
 
@@ -47,5 +47,5 @@ test/  scripts/  docs/  postman/  .env.example
 ## Assumptions & limitations
 - Single store (one configured domain). Multi-store would add a stores table + per-store tokens (that is Part 3's design).
 - `status` values are Shopify's `ACTIVE | DRAFT | ARCHIVED`.
-- Express was not used because packages could not be installed in the build environment; see architecture notes for the trade-off. Bonus items done: search (`q`), read caching. Not done: bulk operations, import progress, retry queue.
+- Bonus items done: search (`q`), read caching. Not done: bulk operations, import progress, retry queue.
 - **Not yet run against a live store** - please do the manual checks above and screenshot them for the submission.

@@ -1,16 +1,19 @@
 'use strict';
 const http = require('node:http');
 const crypto = require('node:crypto');
+const express = require('express');
 const { createLogger } = require('./lib/logger');
 const { createCache } = require('./lib/cache');
 const { HttpError, badRequest } = require('./lib/errors');
 const { toGid } = require('./lib/ids');
+const { safeEqual } = require('./lib/security');
 const { validateListQuery, validateCreate, validateUpdate } = require('./lib/validate');
-const { readRaw, send, createRouter, safeEqual } = require('./http');
 const { createShopifyClient } = require('./shopify/client');
 const { createProductService } = require('./shopify/products');
 const { openDb } = require('./db');
 const { createWebhookService } = require('./webhooks');
+
+const BODY_LIMIT = '1mb';
 
 function createApp(config, overrides = {}) {
   const logger = overrides.logger || createLogger(config.logLevel);
@@ -18,68 +21,79 @@ function createApp(config, overrides = {}) {
   const shopify = overrides.shopify || createShopifyClient(config.shop, { logger, sleepImpl: overrides.sleepImpl });
   const products = createProductService({ shopify, config, cache: createCache(config.cacheTtlMs), logger });
   const webhooks = createWebhookService({ db, config, logger });
-  const router = createRouter();
 
-  const json = async (req) => {
-    const raw = await readRaw(req);
-    if (!raw.length) throw badRequest('Request body is required');
-    if (!/application\/json/i.test(req.headers['content-type'] || '')) throw new HttpError(415, 'UNSUPPORTED_MEDIA_TYPE', 'Content-Type must be application/json');
-    try { return JSON.parse(raw.toString('utf8')); } catch { throw badRequest('Body is not valid JSON'); }
+  const app = express();
+  app.disable('x-powered-by');
+
+  // ---- request id, security headers, access log ----
+  app.use((req, res, next) => {
+    const started = Date.now();
+    req.id = crypto.randomUUID();
+    res.set({ 'x-request-id': req.id, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+    res.on('finish', () => logger.info('request', { reqId: req.id, method: req.method, path: req.path, status: res.statusCode, ms: Date.now() - started }));
+    next();
+  });
+
+  app.get('/health', (req, res) => res.json({ status: 'ok', apiVersion: config.shop.apiVersion }));
+
+  // ---- Webhook ----
+  // HMAC is computed over the exact bytes Shopify sent, so this route gets express.raw() (a Buffer) and NEVER express.json().
+  // It is authenticated by signature, not by API key, so it is registered before the API-key middleware.
+  app.post('/api/webhooks/products-update', express.raw({ type: () => true, limit: BODY_LIMIT }), (req, res) => {
+    const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    res.json(webhooks.handleProductsUpdate({ rawBody, headers: req.headers })); // 200 even for duplicates, so Shopify stops retrying
+  });
+
+  // ---- Everything else under /api needs the internal API key ----
+  const api = express.Router();
+  api.use((req, res, next) => {
+    const supplied = req.headers['x-api-key'];
+    if (!config.internalApiKey || typeof supplied !== 'string' || !supplied || !safeEqual(supplied, config.internalApiKey)) {
+      return next(new HttpError(401, 'UNAUTHORIZED', 'Missing or invalid x-api-key'));
+    }
+    next();
+  });
+
+  const requireJson = (req, res, next) => {
+    if (!/application\/json/i.test(req.headers['content-type'] || '')) return next(new HttpError(415, 'UNSUPPORTED_MEDIA_TYPE', 'Content-Type must be application/json'));
+    next();
   };
+  const requireBody = (req, res, next) => {
+    if (!Number(req.headers['content-length']) && !req.headers['transfer-encoding']) return next(badRequest('Request body is required'));
+    next();
+  };
+  const jsonBody = [requireJson, requireBody, express.json({ limit: BODY_LIMIT })];
   const productGid = (id) => toGid('Product', id, 'id');
 
-  // ---- routes ----
-  router.add('GET', '/health', async () => ({ status: 200, body: { status: 'ok', apiVersion: config.shop.apiVersion } }), { public: true });
-
-  router.add('GET', '/api/products', async ({ query }) => ({ status: 200, body: await products.list(validateListQuery(query)) }));
-  router.add('GET', '/api/products/:id', async ({ params }) => ({ status: 200, body: await products.get(productGid(params.id)) }));
-  router.add('POST', '/api/products', async ({ req }) => {
-    const body = validateCreate(await json(req));
-    return { status: 201, body: await products.create(body) };
+  api.get('/products', async (req, res) => res.json(await products.list(validateListQuery(req.query))));
+  api.get('/products/:id', async (req, res) => res.json(await products.get(productGid(req.params.id))));
+  api.post('/products', jsonBody, async (req, res) => res.status(201).json(await products.create(validateCreate(req.body))));
+  api.put('/products/:id', jsonBody, async (req, res) => {
+    const id = productGid(req.params.id);
+    res.json(await products.update(id, validateUpdate(req.body)));
   });
-  router.add('PUT', '/api/products/:id', async ({ req, params }) => {
-    const id = productGid(params.id);
-    const body = validateUpdate(await json(req));
-    return { status: 200, body: await products.update(id, body) };
-  });
+  api.get('/webhooks/events', (req, res) => res.json({ events: webhooks.listEvents(Math.min(Number(req.query.limit) || 50, 200)) }));
+  app.use('/api', api);
 
-  // Webhook: must read the RAW body (HMAC is over the exact bytes), and is authenticated by signature, not by API key.
-  router.add('POST', '/api/webhooks/products-update', async ({ req }) => {
-    const rawBody = await readRaw(req);
-    const result = webhooks.handleProductsUpdate({ rawBody, headers: req.headers });
-    return { status: 200, body: result }; // 2xx quickly, including for duplicates, so Shopify stops retrying
-  }, { public: true });
-  router.add('GET', '/api/webhooks/events', async ({ query }) => ({ status: 200, body: { events: webhooks.listEvents(Math.min(Number(query.limit) || 50, 200)) } }));
-
-  const server = http.createServer(async (req, res) => {
-    const reqId = crypto.randomUUID();
-    const started = Date.now();
-    const url = new URL(req.url, 'http://x');
-    let status = 500;
-    try {
-      const m = router.match(req.method, url.pathname);
-      if (!m.route) {
-        throw m.pathMatched ? new HttpError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed') : new HttpError(404, 'NOT_FOUND', 'Route not found');
-      }
-      if (!m.route.opts.public) {
-        const supplied = req.headers['x-api-key'] || '';
-        if (!config.internalApiKey || !supplied || !safeEqual(String(supplied), config.internalApiKey)) throw new HttpError(401, 'UNAUTHORIZED', 'Missing or invalid x-api-key');
-      }
-      const out = await m.route.handler({ req, params: m.params, query: Object.fromEntries(url.searchParams) });
-      status = out.status;
-      send(res, status, out.body, { 'x-request-id': reqId });
-    } catch (err) {
-      const known = err instanceof HttpError;
-      status = known ? err.status : 500;
-      if (!known) logger.error('request.unhandled', { reqId, message: err.message });
-      const headers = { 'x-request-id': reqId };
-      if (err.code === 'SHOPIFY_THROTTLED') headers['retry-after'] = '2';
-      send(res, status, { error: { code: known ? err.code : 'INTERNAL_ERROR', message: known ? err.message : 'Internal server error', ...(err.details ? { details: err.details } : {}), requestId: reqId } }, headers);
-    } finally {
-      logger.info('request', { reqId, method: req.method, path: url.pathname, status, ms: Date.now() - started });
+  // ---- 404 + error handler ----
+  app.use((req, res, next) => next(new HttpError(404, 'NOT_FOUND', 'Route not found')));
+  // eslint-disable-next-line no-unused-vars
+  app.use((err, req, res, next) => {
+    let e = err;
+    if (!(e instanceof HttpError)) {
+      // body-parser / raw-body errors carry .type and .status
+      if (e?.type === 'entity.parse.failed') e = badRequest('Body is not valid JSON');
+      else if (e?.type === 'entity.too.large') e = new HttpError(413, 'PAYLOAD_TOO_LARGE', 'Request body too large');
+      else if (Number.isInteger(e?.status) && e.status >= 400 && e.status < 500) e = new HttpError(e.status, 'BAD_REQUEST', 'Bad request');
+      else logger.error('request.unhandled', { reqId: req.id, message: err?.message });
     }
+    const known = e instanceof HttpError;
+    const status = known ? e.status : 500;
+    if (e.code === 'SHOPIFY_THROTTLED') res.set('retry-after', '2');
+    res.status(status).json({ error: { code: known ? e.code : 'INTERNAL_ERROR', message: known ? e.message : 'Internal server error', ...(known && e.details ? { details: e.details } : {}), requestId: req.id } });
   });
 
-  return { server, db, logger, close: () => new Promise((r) => server.close(() => { db.close(); r(); })) };
+  const server = http.createServer(app);
+  return { app, server, db, logger, close: () => new Promise((r) => server.close(() => { db.close(); r(); })) };
 }
 module.exports = { createApp };

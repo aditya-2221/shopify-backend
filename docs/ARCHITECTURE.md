@@ -1,12 +1,12 @@
 # Architecture & API-version notes
 
 ```
-client --x-api-key--> http.js router --> validate.js --> shopify/products.js (service) --> shopify/client.js --> Shopify Admin GraphQL
+client --x-api-key--> Express router --> validate.js --> shopify/products.js (service) --> shopify/client.js --> Shopify Admin GraphQL
 Shopify --HMAC webhook--> /api/webhooks/products-update --> webhooks.js --> SQLite (webhook_events, product_snapshots)
 ```
 | Path | Responsibility |
 |---|---|
-| `src/app.js`, `src/http.js` | HTTP server, routing, API-key check, error envelope, request logging |
+| `src/app.js` | Express app: routes, API-key middleware, error handler, request logging |
 | `src/lib/validate.js` | Request validation (hand-written, returns field-level errors) |
 | `src/shopify/client.js` | GraphQL transport: retry, backoff, throttle handling, error mapping |
 | `src/shopify/auth.js` | Access token (client-credentials grant with refresh, or static token) |
@@ -15,7 +15,7 @@ Shopify --HMAC webhook--> /api/webhooks/products-update --> webhooks.js --> SQLi
 | `src/webhooks.js`, `src/db.js` | Webhook verification, dedupe, storage |
 
 ## Decisions
-- **No framework / no npm dependencies.** Plain Node `http`, `fetch`, `crypto`, `node:sqlite` (Node >= 22.5). Reasons: the build environment could not install packages, so this is the only way the code could be run and tested end to end; it also gives full control of the raw body for HMAC. Trade-off: a 40-line router instead of Express. Porting to Express is mechanical (handlers are `({req, params, query}) -> {status, body}`); use `express.raw({type:'application/json'})` on the webhook route.
+- **Express 5.** Routes are thin handlers that call validation + services. The webhook route uses `express.raw()` (Buffer) and is registered before `express.json()`/the API-key middleware, because HMAC must be computed over the exact bytes Shopify sent. JSON routes check `Content-Type` and map body-parser errors to 400/413/415.
 - **SQLite** for the webhook log: zero setup, and `UNIQUE(event_id)` gives atomic idempotency. For multiple server instances use Postgres with the same constraint.
 - **Webhooks ack fast.** Verification + one insert is cheap, so it is done inline. Heavier follow-up work should be put on a queue after the insert (the stored row is the job).
 - **Throttling.** Reads `extensions.cost.throttleStatus`; waits when the bucket is low, retries `THROTTLED` errors and HTTP 429 with `Retry-After`, exponential backoff + jitter for 5xx/network. Product list queries are sized to stay far below the 1000-point single-query cap (50 products x 10 variants).
