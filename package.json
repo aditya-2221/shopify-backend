@@ -1,0 +1,16 @@
+{
+  "name": "shopify-product-api",
+  "version": "1.0.0",
+  "description": "Node.js backend for Shopify product management via the Admin GraphQL API",
+  "private": true,
+  "type": "commonjs",
+  "main": "src/server.js",
+  "engines": { "node": ">=22.5.0" },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/server.js",
+    "dev": "node --watch --disable-warning=ExperimentalWarning src/server.js",
+    "test": "node --disable-warning=ExperimentalWarning --test \"test/*.test.js\"",
+    "register-webhook": "node scripts/register-webhook.js"
+  },
+  "license": "UNLICENSED"
+}
